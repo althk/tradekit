@@ -320,3 +320,25 @@ func chunkDays(unit string, interval int) int {
 		return 1800
 	}
 }
+
+// holdingRow is one row of the long-term-holdings response.
+type holdingRow struct {
+	ISIN            string  `json:"isin"`
+	Exchange        string  `json:"exchange"`
+	TradingSymbol   string  `json:"trading_symbol"`
+	InstrumentToken string  `json:"instrument_token"`
+	Quantity        int     `json:"quantity"`
+	T1Quantity      int     `json:"t1_quantity"`
+	UsedQuantity    int     `json:"used_quantity"`
+	AveragePrice    float64 `json:"average_price"`
+	LastPrice       float64 `json:"last_price"`
+	PnL             float64 `json:"pnl"`
+	DayChange       float64 `json:"day_change"`
+}
+
+// holdingQuantity is settled stock plus T1 less what was sold today, matching
+// the Kite adapter. Upstox leaves sold-today shares in quantity until
+// settlement.
+func holdingQuantity(r holdingRow) int {
+	return r.Quantity + r.T1Quantity - r.UsedQuantity
+}
