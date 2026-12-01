@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math"
 	"strings"
+	"time"
 
 	"github.com/althk/tradekit/go/core/domain"
 	"github.com/althk/tradekit/go/core/money"
@@ -341,4 +342,63 @@ type holdingRow struct {
 // settlement.
 func holdingQuantity(r holdingRow) int {
 	return r.Quantity + r.T1Quantity - r.UsedQuantity
+}
+
+// tradeRow is one row of the historical-trades response
+// (data.trade_history).
+type tradeRow struct {
+	Exchange     string  `json:"exchange"`
+	Symbol       string  `json:"symbol"`
+	ScripName    string  `json:"scrip_name"`
+	ISIN         string  `json:"isin"`
+	TradeID      string  `json:"trade_id"`
+	TradeDate    string  `json:"trade_date"`
+	Quantity     int     `json:"quantity"`
+	Amount       float64 `json:"amount"`
+	BuyAverage   float64 `json:"buy_average"`
+	SellAverage  float64 `json:"sell_average"`
+	TransactionT string  `json:"transaction_type"`
+}
+
+// tradePage is the data object of the historical-trades response.
+type tradePage struct {
+	TradeHistory []tradeRow `json:"trade_history"`
+}
+
+// tradeSettleHour and tradeSettleMinute are the time of day stamped on a trade, which the API dates
+// but does not time.
+const tradeSettleHour, tradeSettleMinute = 15, 30
+
+// fillFromTrade maps one wire row to a Fill. It reports an error for a row
+// whose date or quantity cannot be used, so a bad row is not silently booked.
+func (c *Client) fillFromTrade(r tradeRow) (Fill, error) {
+	d, err := time.ParseInLocation("2006-01-02", strings.TrimSpace(r.TradeDate), istLocation())
+	if err != nil {
+		return Fill{}, fmt.Errorf("trade %q: bad trade_date %q: %w", r.TradeID, r.TradeDate, err)
+	}
+	if r.Quantity <= 0 {
+		return Fill{}, fmt.Errorf("trade %q: non-positive quantity %d", r.TradeID, r.Quantity)
+	}
+	side := fromTransactionType(r.TransactionT)
+	avg := r.BuyAverage
+	if side == domain.Sell {
+		avg = r.SellAverage
+	}
+	price := paise(avg)
+	if avg <= 0 {
+		price = paise(r.Amount / float64(r.Quantity))
+	}
+	sym := r.Symbol
+	if sym == "" {
+		sym = r.ScripName
+	}
+	return Fill{
+		TradeID:    r.TradeID,
+		Key:        domain.InstrumentKey{Exchange: exchangeFor(r.Exchange), Symbol: sym},
+		ISIN:       r.ISIN,
+		Side:       side,
+		Quantity:   r.Quantity,
+		Price:      price,
+		ExecutedAt: time.Date(d.Year(), d.Month(), d.Day(), tradeSettleHour, tradeSettleMinute, 0, 0, istLocation()),
+	}, nil
 }
