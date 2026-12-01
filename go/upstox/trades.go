@@ -12,7 +12,12 @@ import (
 	"github.com/althk/tradekit/go/core/money"
 )
 
-const tradesPageSize = 100
+const (
+	tradesPageSize = 100
+	// tradesMaxPages bounds paging per window so a server that never returns a
+	// short page cannot loop forever.
+	tradesMaxPages = 1000
+)
 
 // Fill is one executed trade. It mirrors zerodha.Fill; the two are separate
 // types because the adapters are separate modules.
@@ -78,7 +83,7 @@ func fyEnd(d time.Time, loc *time.Location) time.Time {
 
 func (c *Client) tradesWindow(ctx context.Context, segment string, from, to time.Time) ([]Fill, error) {
 	var out []Fill
-	for page := 1; ; page++ {
+	for page := 1; page <= tradesMaxPages; page++ {
 		q := url.Values{}
 		q.Set("segment", segment)
 		q.Set("start_date", from.Format(time.DateOnly))
@@ -109,4 +114,5 @@ func (c *Client) tradesWindow(ctx context.Context, segment string, from, to time
 			return out, nil
 		}
 	}
+	return nil, fmt.Errorf("upstox: historical trades %s..%s: exceeded %d pages", from.Format(time.DateOnly), to.Format(time.DateOnly), tradesMaxPages)
 }

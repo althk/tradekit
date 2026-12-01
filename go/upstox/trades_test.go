@@ -130,3 +130,86 @@ func TestHistoricalTradesErrors(t *testing.T) {
 		t.Error("want error for reversed range")
 	}
 }
+
+func serveRows(t *testing.T, rows string) *Client {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"status":"success","data":{"trade_history":[` + rows + `]}}`))
+	}))
+	t.Cleanup(srv.Close)
+	c, _ := newTestClient(t, srv)
+	return c
+}
+
+func TestHistoricalTradesRowValidation(t *testing.T) {
+	base := `{"exchange":"NSE","symbol":"X","isin":"I","trade_id":"T","trade_date":"2024-05-06","quantity":1,"amount":10,"buy_average":10,"transaction_type":"BUY"}`
+	cases := map[string]string{
+		"empty side":    strings.Replace(base, `"BUY"`, `""`, 1),
+		"unknown side":  strings.Replace(base, `"BUY"`, `"HOLD"`, 1),
+		"zero qty":      strings.Replace(base, `"quantity":1`, `"quantity":0`, 1),
+		"negative qty":  strings.Replace(base, `"quantity":1`, `"quantity":-2`, 1),
+		"empty symbol":  strings.Replace(base, `"symbol":"X"`, `"symbol":""`, 1),
+		"empty tradeid": strings.Replace(base, `"trade_id":"T"`, `"trade_id":""`, 1),
+	}
+	loc := istLocation()
+	d := time.Date(2024, 5, 1, 0, 0, 0, 0, loc)
+	for name, row := range cases {
+		t.Run(name, func(t *testing.T) {
+			if _, err := serveRows(t, row).HistoricalTrades(context.Background(), "EQ", d, d); err == nil {
+				t.Error("want error")
+			}
+		})
+	}
+	// lower-case side is accepted.
+	got, err := serveRows(t, strings.Replace(base, `"BUY"`, `"buy"`, 1)).HistoricalTrades(context.Background(), "EQ", d, d)
+	if err != nil || len(got) != 1 || got[0].Side != domain.Buy {
+		t.Errorf("lower-case buy: %v %+v", err, got)
+	}
+}
+
+func TestHistoricalTradesPriceFallsBackToAmount(t *testing.T) {
+	row := `{"exchange":"NSE","symbol":"X","isin":"I","trade_id":"T","trade_date":"2024-05-06","quantity":4,"amount":1001,"buy_average":0,"transaction_type":"BUY"}`
+	loc := istLocation()
+	d := time.Date(2024, 5, 1, 0, 0, 0, 0, loc)
+	got, err := serveRows(t, row).HistoricalTrades(context.Background(), "EQ", d, d)
+	if err != nil || len(got) != 1 || got[0].Price != money.MustParse("250.25") {
+		t.Errorf("got %+v err %v", got, err)
+	}
+}
+
+func TestHistoricalTradesExactFullPage(t *testing.T) {
+	var calls int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		rows := []string{}
+		if r.URL.Query().Get("page_number") == "1" {
+			for i := 0; i < 100; i++ {
+				rows = append(rows, tradeJSON(i, "BUY"))
+			}
+		}
+		_, _ = w.Write([]byte(`{"status":"success","data":{"trade_history":[` + strings.Join(rows, ",") + `]}}`))
+	}))
+	defer srv.Close()
+	c, _ := newTestClient(t, srv)
+	loc := istLocation()
+	d := time.Date(2024, 5, 1, 0, 0, 0, 0, loc)
+	got, err := c.HistoricalTrades(context.Background(), "EQ", d, d)
+	if err != nil || len(got) != 100 || calls != 2 {
+		t.Errorf("fills=%d calls=%d err=%v", len(got), calls, err)
+	}
+}
+
+func TestHistoricalTradesPageCap(t *testing.T) {
+	var calls int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls++
+		_, _ = w.Write([]byte(`{"status":"success","data":{"trade_history":[` + strings.Repeat(tradeJSON(1, "BUY")+",", 99) + tradeJSON(1, "BUY") + `]}}`))
+	}))
+	defer srv.Close()
+	c, _ := newTestClient(t, srv)
+	loc := istLocation()
+	d := time.Date(2024, 5, 1, 0, 0, 0, 0, loc)
+	if _, err := c.HistoricalTrades(context.Background(), "EQ", d, d); err == nil || calls != tradesMaxPages {
+		t.Errorf("want cap error after %d calls, got calls=%d err=%v", tradesMaxPages, calls, err)
+	}
+}

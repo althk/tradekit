@@ -349,7 +349,6 @@ func holdingQuantity(r holdingRow) int {
 type tradeRow struct {
 	Exchange     string  `json:"exchange"`
 	Symbol       string  `json:"symbol"`
-	ScripName    string  `json:"scrip_name"`
 	ISIN         string  `json:"isin"`
 	TradeID      string  `json:"trade_id"`
 	TradeDate    string  `json:"trade_date"`
@@ -379,7 +378,21 @@ func (c *Client) fillFromTrade(r tradeRow) (Fill, error) {
 	if r.Quantity <= 0 {
 		return Fill{}, fmt.Errorf("trade %q: non-positive quantity %d", r.TradeID, r.Quantity)
 	}
-	side := fromTransactionType(r.TransactionT)
+	if strings.TrimSpace(r.TradeID) == "" {
+		return Fill{}, fmt.Errorf("trade with empty trade_id on %s", r.TradeDate)
+	}
+	if strings.TrimSpace(r.Symbol) == "" {
+		return Fill{}, fmt.Errorf("trade %q: empty symbol", r.TradeID)
+	}
+	var side domain.Side
+	switch strings.ToUpper(strings.TrimSpace(r.TransactionT)) {
+	case transactionTypeBuy:
+		side = domain.Buy
+	case transactionTypeSell:
+		side = domain.Sell
+	default:
+		return Fill{}, fmt.Errorf("trade %q: unknown transaction_type %q", r.TradeID, r.TransactionT)
+	}
 	avg := r.BuyAverage
 	if side == domain.Sell {
 		avg = r.SellAverage
@@ -388,13 +401,9 @@ func (c *Client) fillFromTrade(r tradeRow) (Fill, error) {
 	if avg <= 0 {
 		price = paise(r.Amount / float64(r.Quantity))
 	}
-	sym := r.Symbol
-	if sym == "" {
-		sym = r.ScripName
-	}
 	return Fill{
 		TradeID:    r.TradeID,
-		Key:        domain.InstrumentKey{Exchange: exchangeFor(r.Exchange), Symbol: sym},
+		Key:        domain.InstrumentKey{Exchange: exchangeFor(r.Exchange), Symbol: r.Symbol},
 		ISIN:       r.ISIN,
 		Side:       side,
 		Quantity:   r.Quantity,
