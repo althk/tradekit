@@ -8,9 +8,11 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/althk/tradekit/go/core/ratelimit"
 )
@@ -239,10 +241,11 @@ func (t *Telegram) drain(ctx context.Context) {
 		t.pending = t.pending[1:]
 		t.mu.Unlock()
 
-		if err := t.limiter.Wait(ctx); err != nil {
-			return
-		}
 		if err := t.send(ctx, m); err != nil {
+			if ctx.Err() != nil {
+				// Close gave up; it reports what was left undelivered.
+				return
+			}
 			t.failed.Add(1)
 			t.log.Warn("harness: notification failed", "level", m.level.String(), "err", err.Error())
 			continue
@@ -251,8 +254,27 @@ func (t *Telegram) drain(ctx context.Context) {
 	}
 }
 
-// send posts one message. A non-info level is prefixed so the chat shows
-// urgency without needing formatting the API may reject.
+// Telegram's sendMessage limit is 4096 UTF-16 code units. A UTF-8 string's
+// byte length is never smaller than its UTF-16 length (1-3 byte runes are one
+// unit, 4-byte runes are two), so bounding bytes is a conservative bound on
+// what Telegram counts, and it is cheap to compute.
+const (
+	telegramMaxText = 4096 // above this many bytes a text is split
+	telegramChunk   = 4000 // max bytes of original text per chunk, before the "(i/n) " prefix
+	errBodyLimit    = 4 << 10
+	errDescLimit    = 200 // runes of Telegram's error description kept in an error
+)
+
+// send delivers one logical message. A non-info level is prefixed so the chat
+// shows urgency without needing formatting the API may reject.
+//
+// Splitting of overlong texts happens here, at send time, not in Notify: the
+// queue holds logical messages, so its capacity and drop-oldest semantics
+// count notifications, and an overflow can never evict the middle of a
+// message and leave a chat with "(1/3)" and "(3/3)". Each chunk waits on the
+// rate limiter, so a long message costs as many rate tokens as API calls it
+// makes. The first failed chunk aborts the rest — later parts without the
+// earlier ones mislead — and the whole message counts as one failure.
 func (t *Telegram) send(ctx context.Context, m message) error {
 	text := m.text
 	switch m.level {
@@ -261,6 +283,27 @@ func (t *Telegram) send(ctx context.Context, m message) error {
 	case Alert:
 		text = "[ALERT] " + text
 	}
+	chunks := splitText(text, telegramMaxText, telegramChunk)
+	for i, c := range chunks {
+		if len(chunks) > 1 {
+			c = fmt.Sprintf("(%d/%d) %s", i+1, len(chunks), c)
+		}
+		if err := t.limiter.Wait(ctx); err != nil {
+			return err
+		}
+		if err := t.post(ctx, c); err != nil {
+			if len(chunks) > 1 {
+				return fmt.Errorf("part %d/%d: %w", i+1, len(chunks), err)
+			}
+			return err
+		}
+	}
+	return nil
+}
+
+// post makes one sendMessage call. Errors never carry the request URL, which
+// carries the token.
+func (t *Telegram) post(ctx context.Context, text string) error {
 	body, err := json.Marshal(map[string]string{"chat_id": t.chatID, "text": text})
 	if err != nil {
 		return err
@@ -268,7 +311,7 @@ func (t *Telegram) send(ctx context.Context, m message) error {
 	url := t.baseURL + "/bot" + t.token.Reveal() + "/sendMessage"
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
 	if err != nil {
-		return err
+		return fmt.Errorf("building telegram request: %s", redactToken(err.Error(), t.token))
 	}
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := t.client.Do(req)
@@ -277,11 +320,75 @@ func (t *Telegram) send(ctx context.Context, m message) error {
 		return fmt.Errorf("posting to telegram: %s", redactToken(err.Error(), t.token))
 	}
 	defer func() { _ = resp.Body.Close() }()
-	_, _ = io.Copy(io.Discard, resp.Body)
 	if resp.StatusCode != http.StatusOK {
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, errBodyLimit))
+		_, _ = io.Copy(io.Discard, resp.Body)
+		if desc := t.describe(raw); desc != "" {
+			return fmt.Errorf("telegram returned HTTP %d: %s", resp.StatusCode, desc)
+		}
 		return fmt.Errorf("telegram returned HTTP %d", resp.StatusCode)
 	}
+	_, _ = io.Copy(io.Discard, resp.Body)
 	return nil
+}
+
+// describe extracts a human-readable reason from a non-200 response body:
+// Telegram's {"ok":false,"description":"..."} when present, else the raw body
+// (a proxy's error page, say). The result is token-redacted, flattened to one
+// line and capped at errDescLimit runes.
+func (t *Telegram) describe(raw []byte) string {
+	var apiErr struct {
+		Description string `json:"description"`
+	}
+	desc := ""
+	if json.Unmarshal(raw, &apiErr) == nil && apiErr.Description != "" {
+		desc = apiErr.Description
+	} else {
+		desc = string(raw)
+	}
+	desc = redactToken(desc, t.token)
+	desc = strings.Join(strings.Fields(strings.ToValidUTF8(desc, "\ufffd")), " ")
+	if r := []rune(desc); len(r) > errDescLimit {
+		desc = string(r[:errDescLimit]) + "..."
+	}
+	return desc
+}
+
+// splitText returns text unchanged when it is at most limit bytes; otherwise
+// it splits it into chunks of at most size bytes, breaking after a newline
+// where possible and hard-splitting a single overlong line at a rune
+// boundary. Concatenating the chunks yields text exactly.
+func splitText(text string, limit, size int) []string {
+	if len(text) <= limit {
+		return []string{text}
+	}
+	var chunks []string
+	var cur strings.Builder
+	flush := func() {
+		if cur.Len() > 0 {
+			chunks = append(chunks, cur.String())
+			cur.Reset()
+		}
+	}
+	for _, line := range strings.SplitAfter(text, "\n") {
+		if cur.Len()+len(line) > size {
+			flush()
+		}
+		for len(line) > size {
+			cut := size
+			for cut > 0 && !utf8.RuneStart(line[cut]) {
+				cut--
+			}
+			if cut == 0 { // not valid UTF-8 near the cut; split on bytes
+				cut = size
+			}
+			chunks = append(chunks, line[:cut])
+			line = line[cut:]
+		}
+		cur.WriteString(line)
+	}
+	flush()
+	return chunks
 }
 
 // redactToken masks the bot token wherever it appears in a message, because

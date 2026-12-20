@@ -3,6 +3,7 @@ package harness
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -12,6 +13,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf16"
+	"unicode/utf8"
 )
 
 // chat is a fake Telegram that records what it was sent, optionally hanging.
@@ -182,6 +185,185 @@ func TestATransportErrorRedactsTheToken(t *testing.T) {
 		t.Errorf("a transport error must not carry the token: %v", err)
 	}
 	_ = tg.Close()
+}
+
+func TestARefusedSendSurfacesTelegramsDescription(t *testing.T) {
+	const token = "123456:s3cret-token"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		// A description that (absurdly) echoes the token must still be redacted.
+		_, _ = w.Write([]byte(`{"ok":false,"error_code":400,"description":"Bad Request: message is too long (bot` + token + `)"}`))
+	}))
+	t.Cleanup(server.Close)
+	var buf strings.Builder
+	var mu sync.Mutex
+	log := slog.New(slog.NewTextHandler(lockedWriter{&mu, &buf}, nil))
+	tg, err := NewTelegram(token, "chat", WithBaseURL(server.URL), WithLogger(log), WithRate(0))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	err = tg.send(context.Background(), message{level: Info, text: "x"})
+	if err == nil || !strings.Contains(err.Error(), "telegram returned HTTP 400: Bad Request: message is too long") {
+		t.Errorf("the error must carry Telegram's description, got %v", err)
+	}
+	if err != nil && (strings.Contains(err.Error(), token) || strings.Contains(err.Error(), server.URL)) {
+		t.Errorf("the error must carry neither the token nor the URL: %v", err)
+	}
+
+	tg.Notify(context.Background(), Info, "hello")
+	if err := tg.Close(); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	logged := buf.String()
+	mu.Unlock()
+	if !strings.Contains(logged, "notification failed") || !strings.Contains(logged, "message is too long") {
+		t.Errorf("the failure log must carry the description, got %q", logged)
+	}
+	if strings.Contains(logged, token) {
+		t.Errorf("the bot token leaked into the log: %s", logged)
+	}
+}
+
+func TestALongDescriptionIsCapped(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusBadGateway)
+		_, _ = w.Write([]byte(strings.Repeat("é", 10000))) // not JSON, and longer than the read cap
+	}))
+	t.Cleanup(server.Close)
+	tg, err := NewTelegram("tok", "chat", WithBaseURL(server.URL), WithLogger(quiet()), WithRate(0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tg.Close() }()
+	err = tg.send(context.Background(), message{level: Info, text: "x"})
+	if err == nil {
+		t.Fatal("a 502 must fail")
+	}
+	desc := strings.TrimPrefix(err.Error(), "telegram returned HTTP 502: ")
+	if n := utf8.RuneCountInString(strings.TrimSuffix(desc, "...")); n != errDescLimit {
+		t.Errorf("description capped at %d runes, got %d", errDescLimit, n)
+	}
+	if !utf8.ValidString(err.Error()) {
+		t.Error("the error must be valid UTF-8")
+	}
+}
+
+// stripPart removes a "(i/n) " prefix and checks it numbers part i of n.
+func stripPart(t *testing.T, s string, i, n int) string {
+	t.Helper()
+	prefix := fmt.Sprintf("(%d/%d) ", i, n)
+	if !strings.HasPrefix(s, prefix) {
+		t.Fatalf("part %d must start with %q, got %q", i, prefix, s[:min(len(s), 20)])
+	}
+	return strings.TrimPrefix(s, prefix)
+}
+
+func TestALongMessageIsSplitIntoOrderedChunks(t *testing.T) {
+	var lines []string
+	for i := 0; i < 400; i++ {
+		lines = append(lines, fmt.Sprintf("line %03d: RELIANCE qty 10 @ 2500.00 stop 2400.00", i))
+	}
+	text := strings.Join(lines, "\n")
+	c := newChat(t)
+	tg, err := NewTelegram("tok", "chat", WithBaseURL(c.server.URL), WithLogger(quiet()), WithRate(0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tg.Notify(context.Background(), Alert, text)
+	if err := tg.Close(); err != nil {
+		t.Fatal(err)
+	}
+	got := c.received()
+	if len(got) < 2 {
+		t.Fatalf("a %d-byte text must be split, got %d message(s)", len(text), len(got))
+	}
+	var whole strings.Builder
+	for i, s := range got {
+		if len(s) > 4096 {
+			t.Errorf("part %d is %d bytes, over Telegram's limit", i+1, len(s))
+		}
+		body := stripPart(t, s, i+1, len(got))
+		if i < len(got)-1 && !strings.HasSuffix(body, "\n") {
+			t.Errorf("part %d must end at a line boundary, ends %q", i+1, body[len(body)-10:])
+		}
+		whole.WriteString(body)
+	}
+	if whole.String() != "[ALERT] "+text {
+		t.Error("the parts must reassemble to the prefixed original")
+	}
+	if tg.Sent() != 1 || tg.Failed() != 0 {
+		t.Errorf("one logical message: sent %d failed %d", tg.Sent(), tg.Failed())
+	}
+}
+
+func TestAShortMessageIsNotNumbered(t *testing.T) {
+	text := strings.Repeat("a", 4096-len("[WARN] "))
+	if got := splitText("[WARN] "+text, telegramMaxText, telegramChunk); len(got) != 1 {
+		t.Errorf("a text at exactly the limit is sent whole, got %d parts", len(got))
+	}
+	if got := splitText("[WARN] "+text+"a", telegramMaxText, telegramChunk); len(got) != 2 {
+		t.Errorf("one byte over the limit splits, got %d parts", len(got))
+	}
+}
+
+func TestSplittingMultibyteTextDoesNotCorruptIt(t *testing.T) {
+	// One overlong line of 3- and 4-byte runes forces hard splits that would
+	// land inside a rune if the splitter counted bytes naively.
+	text := strings.Repeat("₹日本😀", 2000)
+	c := newChat(t)
+	tg, err := NewTelegram("tok", "chat", WithBaseURL(c.server.URL), WithLogger(quiet()), WithRate(0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tg.Notify(context.Background(), Info, text)
+	if err := tg.Close(); err != nil {
+		t.Fatal(err)
+	}
+	got := c.received()
+	if len(got) < 2 {
+		t.Fatalf("expected a split, got %d message(s)", len(got))
+	}
+	var whole strings.Builder
+	for i, s := range got {
+		if !utf8.ValidString(s) {
+			t.Errorf("part %d is not valid UTF-8: a rune was cut", i+1)
+		}
+		if units := len(utf16.Encode([]rune(s))); units > 4096 {
+			t.Errorf("part %d is %d UTF-16 units, over Telegram's limit", i+1, units)
+		}
+		whole.WriteString(stripPart(t, s, i+1, len(got)))
+	}
+	if whole.String() != text {
+		t.Error("the parts must reassemble to the original multibyte text")
+	}
+}
+
+func TestAFailedChunkAbortsTheRest(t *testing.T) {
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if calls.Add(1) == 2 {
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte(`{"ok":false,"error_code":429,"description":"Too Many Requests: retry after 5"}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	t.Cleanup(server.Close)
+	tg, err := NewTelegram("tok", "chat", WithBaseURL(server.URL), WithLogger(quiet()), WithRate(0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tg.Close() }()
+	err = tg.send(context.Background(), message{level: Info, text: strings.Repeat("x\n", 6000)})
+	if err == nil || !strings.Contains(err.Error(), "part 2/3") || !strings.Contains(err.Error(), "retry after 5") {
+		t.Errorf("the error must name the failed part and Telegram's reason, got %v", err)
+	}
+	if n := calls.Load(); n != 2 {
+		t.Errorf("parts after a failure must not be sent, server saw %d calls", n)
+	}
 }
 
 func TestDiscardAndMultiSatisfyTheInterface(t *testing.T) {
