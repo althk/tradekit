@@ -220,7 +220,7 @@ func (c *Client) fetchCached(ctx context.Context, url, cacheName string, ttl tim
 	if err := os.MkdirAll(c.CacheDir, 0o755); err != nil {
 		return nil, fmt.Errorf("universe: creating cache directory: %w", err)
 	}
-	if err := os.WriteFile(path, body, 0o644); err != nil {
+	if err := writeFileAtomic(path, body); err != nil {
 		return nil, fmt.Errorf("universe: writing cache file %s: %w", path, err)
 	}
 	return body, nil
@@ -377,7 +377,7 @@ type Row struct {
 // carries dozens more — government securities, warrants, partly paid shares —
 // and treating them as equity puts instruments in a universe that cannot be
 // traded the way the strategy assumes.
-var equitySeries = map[string]bool{"EQ": true, "BE": true}
+var equitySeries = map[string]bool{"EQ": true, "BE": true, "BZ": true}
 
 // Bhavcopy returns the day's full securities file.
 //
@@ -386,11 +386,17 @@ var equitySeries = map[string]bool{"EQ": true, "BE": true}
 // cached: a published bhavcopy never changes.
 func (c *Client) Bhavcopy(ctx context.Context, day time.Time) ([]Row, error) {
 	stamp := day.Format("02012006")
-	body, err := c.fetchCached(ctx, c.archives(bhavcopyURL, stamp), "sec_bhavdata_full_"+stamp+".csv", 0)
+	cacheName := "sec_bhavdata_full_" + stamp + ".csv"
+	body, err := c.fetchCached(ctx, c.archives(bhavcopyURL, stamp), cacheName, 0)
 	if err != nil {
 		return nil, err
 	}
-	return ParseBhavcopy(body, day)
+	rows, err := ParseBhavcopy(body, day)
+	if err != nil && c.CacheDir != "" {
+		// A file cached forever must be a valid one: drop it so the next call refetches.
+		_ = os.Remove(filepath.Join(c.CacheDir, cacheName))
+	}
+	return rows, err
 }
 
 // ParseBhavcopy reads the full securities bhavcopy.
@@ -409,7 +415,14 @@ func ParseBhavcopy(body []byte, day time.Time) ([]Row, error) {
 	}
 	col := map[string]int{}
 	for i, name := range header {
-		col[strings.ToUpper(strings.TrimSpace(name))] = i
+		col[strings.ToUpper(strings.TrimSpace(strings.TrimPrefix(name, "\ufeff")))] = i
+	}
+	// An error page served with HTTP 200 (maintenance, captcha) parses as a CSV with no rows;
+	// reject it here rather than report an empty trading day.
+	for _, required := range []string{"SYMBOL", "SERIES", "CLOSE_PRICE"} {
+		if _, ok := col[required]; !ok {
+			return nil, fmt.Errorf("universe: bhavcopy header lacks %s; not a bhavcopy", required)
+		}
 	}
 
 	var out []Row
@@ -611,3 +624,33 @@ var istLocation = sync.OnceValue(func() *time.Location {
 	}
 	return time.FixedZone("IST", 5*3600+1800)
 })
+
+// writeFileAtomic writes body to path through a temporary file and a rename, so a crash or
+// power loss mid-write never leaves a truncated file that a cache would then trust forever.
+func writeFileAtomic(path string, body []byte) error {
+	f, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".*.tmp")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	if _, err := f.Write(body); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Chmod(0o644); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return os.Rename(tmp, path)
+}

@@ -269,8 +269,13 @@ func (c *Client) call(ctx context.Context, fn func() error) error {
 // mutate is call for a request that changes state at Kite. A failure that does
 // not say whether Kite acted is reported as ErrUnknownOutcome, never as
 // transient, so no caller retries its way into a duplicate order.
+// Rate-limiter waits before fn runs are returned unchanged because no request
+// was sent.
 func (c *Client) mutate(ctx context.Context, fn func() error) error {
-	return ambiguous(c.call(ctx, fn))
+	if err := c.general.Wait(ctx); err != nil {
+		return err
+	}
+	return ambiguous(classify(fn()))
 }
 
 // instrumentToken resolves the numeric token the historical endpoint and the

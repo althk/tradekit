@@ -79,22 +79,29 @@ func sentinelFor(err kiteconnect.Error) error {
 	}
 }
 
-// ambiguous reclassifies a transient failure of a call that changes state.
+// ambiguous reclassifies a failure of a call that changes state.
 //
 // Kite reports a client timeout as NetworkError and an undecodable success as
-// DataError; both, like its GeneralError and a 5xx, can arrive after the order
-// reached the OMS. Only a rate limit is known to have been refused before any
-// processing, so it alone stays transient.
+// DataError; both, like its GeneralError, a 5xx, or a raw transport error
+// (e.g. *url.Error, io.EOF, context.DeadlineExceeded), can arrive after the
+// order reached the OMS. Only an explicit rejection, an expired token, and a
+// rate limit (429) are known to have been refused before processing.
 func ambiguous(err error) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, ErrRejected) || errors.Is(err, ErrTokenExpired) {
+		return err
+	}
 	var c *classified
-	if !errors.As(err, &c) || !errors.Is(c.sentinel, ErrTransient) {
-		return err
+	if errors.As(err, &c) {
+		var kerr kiteconnect.Error
+		if errors.As(c.err, &kerr) && kerr.Code == http.StatusTooManyRequests {
+			return err
+		}
+		return &classified{sentinel: ErrUnknownOutcome, err: c.err}
 	}
-	var kerr kiteconnect.Error
-	if errors.As(c.err, &kerr) && kerr.Code == http.StatusTooManyRequests {
-		return err
-	}
-	return &classified{sentinel: ErrUnknownOutcome, err: c.err}
+	return &classified{sentinel: ErrUnknownOutcome, err: err}
 }
 
 // classified carries both the sentinel and the SDK's own error, so errors.Is

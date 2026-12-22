@@ -134,4 +134,15 @@ func TestAmbiguousWriteFailureIsAnUnknownOutcome(t *testing.T) {
 	if !errors.Is(rejected, ErrRejected) {
 		t.Errorf("a rejection stays a rejection, got %v", rejected)
 	}
+	expired := ambiguous(classify(kiteconnect.Error{Code: http.StatusForbidden, ErrorType: kiteconnect.TokenError}))
+	if !errors.Is(expired, ErrTokenExpired) {
+		t.Errorf("a token error stays ErrTokenExpired, got %v", expired)
+	}
+	raw := ambiguous(classify(errors.New("unexpected EOF")))
+	if !errors.Is(raw, ErrUnknownOutcome) || !errors.Is(raw, ports.ErrUnknownOutcome) {
+		t.Errorf("a raw transport error must become ErrUnknownOutcome, got %v", raw)
+	}
+	if ambiguous(nil) != nil {
+		t.Errorf("ambiguous(nil) must stay nil")
+	}
 }
