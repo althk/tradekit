@@ -442,6 +442,14 @@ func ParseBhavcopy(body []byte, day time.Time) ([]Row, error) {
 			return strings.TrimSpace(record[i])
 		}
 
+		// The file must be the requested session's. NSE, or a stale cache entry,
+		// can serve another day's bhavcopy under the requested name.
+		if raw := field("DATE1"); raw != "" {
+			if d, err := time.Parse("02-Jan-2006", raw); err == nil && d.Format(time.DateOnly) != day.Format(time.DateOnly) {
+				return nil, fmt.Errorf("universe: bhavcopy DATE1 %s does not match requested %s", d.Format(time.DateOnly), day.Format(time.DateOnly))
+			}
+		}
+
 		symbol := field("SYMBOL")
 		series := strings.ToUpper(field("SERIES"))
 		if symbol == "" || !equitySeries[series] {

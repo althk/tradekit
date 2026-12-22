@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -55,5 +56,17 @@ func TestParseBhavcopyIncludesEQBEBZ(t *testing.T) {
 	}
 	if got["AAA"] != "EQ" || got["BBB"] != "BE" || got["CCC"] != "BZ" {
 		t.Fatalf("unexpected series map: %+v", got)
+	}
+}
+
+func TestParseBhavcopyRejectsOtherDay(t *testing.T) {
+	body := []byte("SYMBOL,SERIES,DATE1,PREV_CLOSE,OPEN_PRICE,HIGH_PRICE,LOW_PRICE,LAST_PRICE,CLOSE_PRICE,AVG_PRICE,TTL_TRD_QNTY\n" +
+		"AAA,EQ,13-JAN-2026,10,10,10,10,10,10,10,1\n")
+	day := time.Date(2026, 1, 14, 0, 0, 0, 0, time.UTC)
+	if _, err := ParseBhavcopy(body, day); err == nil || !strings.Contains(err.Error(), "does not match requested 2026-01-14") {
+		t.Fatalf("want DATE1 mismatch error, got %v", err)
+	}
+	if rows, err := ParseBhavcopy(body, day.AddDate(0, 0, -1)); err != nil || len(rows) != 1 {
+		t.Fatalf("matching day: rows=%d err=%v", len(rows), err)
 	}
 }
