@@ -246,6 +246,8 @@ func (c *Client) toOrder(o kiteconnect.Order) domain.Order {
 // Indian brokers separate the two books, and a CNC bot needs both.
 type Holding struct {
 	Key InstrumentKey
+	// ISIN is the instrument's ISIN, the stable identity across symbol changes.
+	ISIN string
 	// Quantity is settled stock plus T1 -- bought yesterday, not yet
 	// delivered -- which is still the account's exposure.
 	Quantity     int
@@ -289,6 +291,7 @@ func (c *Client) Holdings(ctx context.Context) ([]Holding, error) {
 		}
 		out = append(out, Holding{
 			Key:          domain.InstrumentKey{Exchange: h.Exchange, Symbol: h.Tradingsymbol},
+			ISIN:         h.ISIN,
 			Quantity:     qty,
 			AveragePrice: paise(h.AveragePrice),
 			LastPrice:    paise(h.LastPrice),

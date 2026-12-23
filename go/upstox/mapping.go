@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math"
 	"strings"
+	"time"
 
 	"github.com/althk/tradekit/go/core/domain"
 	"github.com/althk/tradekit/go/core/money"
@@ -319,4 +320,94 @@ func chunkDays(unit string, interval int) int {
 	default: // days, weeks, months
 		return 1800
 	}
+}
+
+// holdingRow is one row of the long-term-holdings response.
+type holdingRow struct {
+	ISIN            string  `json:"isin"`
+	Exchange        string  `json:"exchange"`
+	TradingSymbol   string  `json:"trading_symbol"`
+	InstrumentToken string  `json:"instrument_token"`
+	Quantity        int     `json:"quantity"`
+	T1Quantity      int     `json:"t1_quantity"`
+	UsedQuantity    int     `json:"used_quantity"`
+	AveragePrice    float64 `json:"average_price"`
+	LastPrice       float64 `json:"last_price"`
+	PnL             float64 `json:"pnl"`
+	DayChange       float64 `json:"day_change"`
+}
+
+// holdingQuantity is settled stock plus T1 less what was sold today, matching
+// the Kite adapter. Upstox leaves sold-today shares in quantity until
+// settlement.
+func holdingQuantity(r holdingRow) int {
+	return r.Quantity + r.T1Quantity - r.UsedQuantity
+}
+
+// tradeRow is one row of the historical-trades response
+// (data.trade_history).
+type tradeRow struct {
+	Exchange     string  `json:"exchange"`
+	Symbol       string  `json:"symbol"`
+	ISIN         string  `json:"isin"`
+	TradeID      string  `json:"trade_id"`
+	TradeDate    string  `json:"trade_date"`
+	Quantity     int     `json:"quantity"`
+	Amount       float64 `json:"amount"`
+	BuyAverage   float64 `json:"buy_average"`
+	SellAverage  float64 `json:"sell_average"`
+	TransactionT string  `json:"transaction_type"`
+}
+
+// tradePage is the data object of the historical-trades response.
+type tradePage struct {
+	TradeHistory []tradeRow `json:"trade_history"`
+}
+
+// tradeSettleHour and tradeSettleMinute are the time of day stamped on a trade, which the API dates
+// but does not time.
+const tradeSettleHour, tradeSettleMinute = 15, 30
+
+// fillFromTrade maps one wire row to a Fill. It reports an error for a row
+// whose date or quantity cannot be used, so a bad row is not silently booked.
+func (c *Client) fillFromTrade(r tradeRow) (Fill, error) {
+	d, err := time.ParseInLocation("2006-01-02", strings.TrimSpace(r.TradeDate), istLocation())
+	if err != nil {
+		return Fill{}, fmt.Errorf("trade %q: bad trade_date %q: %w", r.TradeID, r.TradeDate, err)
+	}
+	if r.Quantity <= 0 {
+		return Fill{}, fmt.Errorf("trade %q: non-positive quantity %d", r.TradeID, r.Quantity)
+	}
+	if strings.TrimSpace(r.TradeID) == "" {
+		return Fill{}, fmt.Errorf("trade with empty trade_id on %s", r.TradeDate)
+	}
+	if strings.TrimSpace(r.Symbol) == "" {
+		return Fill{}, fmt.Errorf("trade %q: empty symbol", r.TradeID)
+	}
+	var side domain.Side
+	switch strings.ToUpper(strings.TrimSpace(r.TransactionT)) {
+	case transactionTypeBuy:
+		side = domain.Buy
+	case transactionTypeSell:
+		side = domain.Sell
+	default:
+		return Fill{}, fmt.Errorf("trade %q: unknown transaction_type %q", r.TradeID, r.TransactionT)
+	}
+	avg := r.BuyAverage
+	if side == domain.Sell {
+		avg = r.SellAverage
+	}
+	price := paise(avg)
+	if avg <= 0 {
+		price = paise(r.Amount / float64(r.Quantity))
+	}
+	return Fill{
+		TradeID:    r.TradeID,
+		Key:        domain.InstrumentKey{Exchange: exchangeFor(r.Exchange), Symbol: r.Symbol},
+		ISIN:       r.ISIN,
+		Side:       side,
+		Quantity:   r.Quantity,
+		Price:      price,
+		ExecutedAt: time.Date(d.Year(), d.Month(), d.Day(), tradeSettleHour, tradeSettleMinute, 0, 0, istLocation()),
+	}, nil
 }
