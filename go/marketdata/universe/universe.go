@@ -187,6 +187,13 @@ func (c *Client) get(ctx context.Context, url string) ([]byte, error) {
 // today before the file is published, and a sync must not log those as errors.
 var ErrNotPublished = fmt.Errorf("universe: NSE has published no file for this date")
 
+// ErrStaleBhavcopy reports that NSE returned HTTP 200 carrying an earlier
+// session's DATE1 under the requested date's filename. NSE routinely does this
+// on Sundays and weekday holidays (and can before a session is published).
+// It stays distinct from ErrNotPublished so callers can still reject stale
+// files on trading days while skipping them on closed days.
+var ErrStaleBhavcopy = errors.New("universe: bhavcopy is from an earlier session")
+
 // indexCacheTTL is how long a cached index constituent list is reused. NSE
 // revises constituents periodically; a list cached forever would never add a
 // joiner or retire a leaver.
@@ -381,22 +388,43 @@ var equitySeries = map[string]bool{"EQ": true, "BE": true, "BZ": true}
 
 // Bhavcopy returns the day's full securities file.
 //
-// A day NSE has published nothing for returns ErrNotPublished, which is the
-// normal answer for a weekend, a holiday, or today before publication. It is
-// cached: a published bhavcopy never changes.
+// A day NSE has published nothing for returns ErrNotPublished (404) or an error
+// wrapping ErrStaleBhavcopy (HTTP 200 carrying an earlier session's DATE1, as
+// NSE serves on Sundays and weekday holidays). Only validated files are written
+// to CacheDir.
 func (c *Client) Bhavcopy(ctx context.Context, day time.Time) ([]Row, error) {
 	stamp := day.Format("02012006")
 	cacheName := "sec_bhavdata_full_" + stamp + ".csv"
-	body, err := c.fetchCached(ctx, c.archives(bhavcopyURL, stamp), cacheName, 0)
+	var cachePath string
+	if c.CacheDir != "" {
+		cachePath = filepath.Join(c.CacheDir, cacheName)
+		if cached, err := os.ReadFile(cachePath); err == nil && len(cached) > 0 {
+			rows, parseErr := ParseBhavcopy(cached, day)
+			if parseErr == nil {
+				return rows, nil
+			}
+			// A file cached forever must be a valid one: drop it and refetch.
+			_ = os.Remove(cachePath)
+		}
+	}
+
+	body, err := c.get(ctx, c.archives(bhavcopyURL, stamp))
 	if err != nil {
 		return nil, err
 	}
 	rows, err := ParseBhavcopy(body, day)
-	if err != nil && c.CacheDir != "" {
-		// A file cached forever must be a valid one: drop it so the next call refetches.
-		_ = os.Remove(filepath.Join(c.CacheDir, cacheName))
+	if err != nil {
+		return nil, err
 	}
-	return rows, err
+	if cachePath != "" {
+		if err := os.MkdirAll(c.CacheDir, 0o755); err != nil {
+			return nil, fmt.Errorf("universe: creating cache directory: %w", err)
+		}
+		if err := writeFileAtomic(cachePath, body); err != nil {
+			return nil, fmt.Errorf("universe: writing cache file %s: %w", cachePath, err)
+		}
+	}
+	return rows, nil
 }
 
 // ParseBhavcopy reads the full securities bhavcopy.
@@ -442,11 +470,19 @@ func ParseBhavcopy(body []byte, day time.Time) ([]Row, error) {
 			return strings.TrimSpace(record[i])
 		}
 
-		// The file must be the requested session's. NSE, or a stale cache entry,
-		// can serve another day's bhavcopy under the requested name.
+		// The file must be the requested session's. On Sundays and weekday holidays
+		// (or before publication), NSE serves HTTP 200 carrying the prior session's
+		// CSV; wrap ErrStaleBhavcopy so callers can distinguish carry-forward from
+		// a future-date corruption mismatch.
 		if raw := field("DATE1"); raw != "" {
-			if d, err := time.Parse("02-Jan-2006", raw); err == nil && d.Format(time.DateOnly) != day.Format(time.DateOnly) {
-				return nil, fmt.Errorf("universe: bhavcopy DATE1 %s does not match requested %s", d.Format(time.DateOnly), day.Format(time.DateOnly))
+			if d, err := time.Parse("2-Jan-2006", raw); err == nil {
+				got, want := d.Format(time.DateOnly), day.Format(time.DateOnly)
+				if got < want {
+					return nil, fmt.Errorf("universe: bhavcopy DATE1 %s does not match requested %s (%w)", got, want, ErrStaleBhavcopy)
+				}
+				if got != want {
+					return nil, fmt.Errorf("universe: bhavcopy DATE1 %s does not match requested %s", got, want)
+				}
 			}
 		}
 
